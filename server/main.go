@@ -9,6 +9,7 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -24,7 +25,19 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
+func newJSONLogger(w io.Writer) *slog.Logger {
+	return slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: slog.LevelInfo}))
+}
+
+func newHandler(st *store.Store, auth *api.Authenticator, allowUnauth bool, reg *prometheus.Registry) http.Handler {
+	mux := http.NewServeMux()
+	api.New(st, auth, allowUnauth).RegisterRoutes(mux)
+	mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{Registry: reg}))
+	return api.RequestLogging(mux)
+}
+
 func main() {
+	slog.SetDefault(newJSONLogger(os.Stdout))
 	if err := run(); err != nil {
 		slog.Error("fatal", "err", err)
 		os.Exit(1)
@@ -56,13 +69,9 @@ func run() error {
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(metrics.NewCollector(st))
 
-	mux := http.NewServeMux()
-	api.New(st, auth, allowUnauth).RegisterRoutes(mux)
-	mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{Registry: reg}))
-
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           mux,
+		Handler:           newHandler(st, auth, allowUnauth, reg),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 

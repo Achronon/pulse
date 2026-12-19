@@ -1,6 +1,9 @@
 package api
 
 import (
+	"bytes"
+	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -174,5 +177,236 @@ func TestNoTokenFailsClosedByDefault(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("status = %d, want 401 (must fail closed on missing token)", resp.StatusCode)
+	}
+}
+
+func captureJSONLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return &buf
+}
+
+func parseLogLines(t *testing.T, raw string) []map[string]any {
+	t.Helper()
+	var out []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+		if line == "" {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(line), &m); err != nil {
+			t.Fatalf("invalid json log line %q: %v", line, err)
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+func TestRequestIDGenerationEchoAndBounds(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "pulse.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	mux := http.NewServeMux()
+	New(st, NewAuthenticator("secret", nil), false).RegisterRoutes(mux)
+	ts := httptest.NewServer(RequestLogging(mux))
+	t.Cleanup(ts.Close)
+
+	t.Run("generates when absent", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/healthz")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		id := resp.Header.Get("X-Request-ID")
+		if !validRequestID(id) {
+			t.Fatalf("generated X-Request-ID %q invalid", id)
+		}
+	})
+
+	t.Run("echoes bounded printable ASCII", func(t *testing.T) {
+		want := strings.Repeat("a", 64)
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/healthz", nil)
+		req.Header.Set("X-Request-ID", want)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if got := resp.Header.Get("X-Request-ID"); got != want {
+			t.Fatalf("X-Request-ID = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("rejects oversized or control chars and replaces", func(t *testing.T) {
+		badIDs := []string{
+			strings.Repeat("x", 65),
+			"has space",
+			"has\ttab",
+			"non-ascii-\xc3\xa9",
+			"   ",
+		}
+		for _, bad := range badIDs {
+			req, _ := http.NewRequest(http.MethodGet, ts.URL+"/healthz", nil)
+			req.Header.Set("X-Request-ID", bad)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			got := resp.Header.Get("X-Request-ID")
+			if got == bad || !validRequestID(got) {
+				t.Fatalf("bad X-Request-ID %q was not safely replaced (got %q)", bad, got)
+			}
+		}
+	})
+}
+
+func TestStructuredAccessAndErrorLogging(t *testing.T) {
+	buf := captureJSONLogs(t)
+	st, err := store.Open(filepath.Join(t.TempDir(), "pulse.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	auth := NewAuthenticator("super-secret-wildcard", map[string]string{"tok-empera-secret": "empera"})
+	mux := http.NewServeMux()
+	New(st, auth, false).RegisterRoutes(mux)
+	// Wrap with RequestLogging too to verify idempotency (exactly 1 log line per checkin)
+	// and logging of 404/405 outside registered routes.
+	ts := httptest.NewServer(RequestLogging(mux))
+	t.Cleanup(ts.Close)
+
+	var allLogs strings.Builder
+	// 1. 200 OK /healthz stays quiet
+	resp, err := http.Get(ts.URL + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if buf.Len() != 0 {
+		t.Fatalf("200 /healthz logged unexpectedly: %s", buf.String())
+	}
+
+	// 2. Successful check-in logs structured JSON with echoed X-Request-ID & project
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/checkin/nightly-job", strings.NewReader(`{"status":"ok","project":"evil"}`))
+	req.Header.Set("Authorization", "Bearer tok-empera-secret")
+	req.Header.Set("X-Request-ID", "req-ok-1")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204", resp.StatusCode)
+	}
+	allLogs.WriteString(buf.String())
+	lines := parseLogLines(t, buf.String())
+	if len(lines) != 1 {
+		t.Fatalf("got %d log lines for 1 checkin, want 1: %s", len(lines), buf.String())
+	}
+	entry := lines[0]
+	if entry["request_id"] != "req-ok-1" ||
+		entry["method"] != "POST" ||
+		entry["path"] != "/v1/checkin/nightly-job" ||
+		entry["slug"] != "nightly-job" ||
+		entry["project"] != "empera" ||
+		entry["status"] != float64(http.StatusNoContent) {
+		t.Errorf("unexpected checkin log entry: %#v", entry)
+	}
+	if _, ok := entry["duration_ms"]; !ok {
+		t.Errorf("missing duration_ms in %#v", entry)
+	}
+	if _, hasErr := entry["error"]; hasErr {
+		t.Errorf("unexpected error key on 204 checkin: %#v", entry)
+	}
+
+	// 3. All sanitized error reasons + 404 on unknown route
+	type errCase struct {
+		name      string
+		method    string
+		path      string
+		token     string
+		body      string
+		wantCode  int
+		wantError string
+	}
+	cases := []errCase{
+		{"invalid_slug", http.MethodPost, "/v1/checkin/BAD%20SLUG", "super-secret-wildcard", `{"status":"ok"}`, http.StatusBadRequest, "invalid_slug"},
+		{"unauthorized", http.MethodPost, "/v1/checkin/nightly-job", "wrong-bearer-token-value", `{"status":"ok"}`, http.StatusUnauthorized, "unauthorized"},
+		{"bad_request", http.MethodPost, "/v1/checkin/nightly-job", "super-secret-wildcard", `{bad`, http.StatusBadRequest, "bad_request"},
+		{"trailing_data", http.MethodPost, "/v1/checkin/nightly-job", "super-secret-wildcard", `{"status":"ok"} tail`, http.StatusBadRequest, "trailing_data"},
+		{"invalid_status", http.MethodPost, "/v1/checkin/nightly-job", "super-secret-wildcard", `{"status":"bogus"}`, http.StatusBadRequest, "invalid_status"},
+		{"negative_value", http.MethodPost, "/v1/checkin/nightly-job", "super-secret-wildcard", `{"status":"ok","interval_seconds":-1}`, http.StatusBadRequest, "negative_value"},
+		{"invalid_severity", http.MethodPost, "/v1/checkin/nightly-job", "super-secret-wildcard", `{"status":"register","severity":"panic"}`, http.StatusBadRequest, "invalid_severity"},
+		{"project_mismatch", http.MethodPost, "/v1/checkin/nightly-job", "super-secret-wildcard", `{"status":"ok","project":"other"}`, http.StatusForbidden, "project_mismatch"},
+		{"not_found", http.MethodGet, "/unknown", "", "", http.StatusNotFound, "not_found"},
+	}
+	for _, tc := range cases {
+		buf.Reset()
+		r, _ := http.NewRequest(tc.method, ts.URL+tc.path, strings.NewReader(tc.body))
+		if tc.token != "" {
+			r.Header.Set("Authorization", "Bearer "+tc.token)
+		}
+		res, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != tc.wantCode {
+			t.Fatalf("%s: status = %d, want %d", tc.name, res.StatusCode, tc.wantCode)
+		}
+		allLogs.WriteString(buf.String())
+		gotReqID := res.Header.Get("X-Request-ID")
+		if !validRequestID(gotReqID) {
+			t.Fatalf("%s: invalid X-Request-ID %q", tc.name, gotReqID)
+		}
+		ls := parseLogLines(t, buf.String())
+		if len(ls) != 1 {
+			t.Fatalf("%s: got %d log lines, want 1: %s", tc.name, len(ls), buf.String())
+		}
+		if ls[0]["error"] != tc.wantError {
+			t.Errorf("%s: error = %v, want %q", tc.name, ls[0]["error"], tc.wantError)
+		}
+		if ls[0]["request_id"] != gotReqID {
+			t.Errorf("%s: logged request_id %v != header %q", tc.name, ls[0]["request_id"], gotReqID)
+		}
+		if ls[0]["status"] != float64(tc.wantCode) {
+			t.Errorf("%s: logged status = %v, want %d", tc.name, ls[0]["status"], tc.wantCode)
+		}
+	}
+
+	// 4. store_error when underlying DB is closed
+	buf.Reset()
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/checkin/nightly-job", strings.NewReader(`{"status":"ok","project":"empera"}`))
+	r.Header.Set("Authorization", "Bearer tok-empera-secret")
+	res, err := http.DefaultClient.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("closed store status = %d, want 500", res.StatusCode)
+	}
+	ls := parseLogLines(t, buf.String())
+	if len(ls) != 1 || ls[0]["error"] != "store_error" {
+		t.Fatalf("closed store logs = %#v, want error=store_error", ls)
+	}
+	allLogs.WriteString(buf.String())
+
+	// 5. Never log bearer tokens or Authorization headers
+	rawLogs := allLogs.String()
+	for _, secret := range []string{"super-secret-wildcard", "tok-empera-secret", "wrong-bearer-token-value", "Bearer ", "Authorization"} {
+		if strings.Contains(rawLogs, secret) {
+			t.Fatalf("secret %q leaked into logs: %s", secret, rawLogs)
+		}
 	}
 }

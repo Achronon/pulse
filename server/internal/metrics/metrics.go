@@ -23,6 +23,7 @@ type Collector struct {
 	lastDuration *prometheus.Desc
 	runs         *prometheus.Desc
 	info         *prometheus.Desc
+	failing      *prometheus.Desc
 }
 
 // NewCollector builds a Collector reading from s.
@@ -39,6 +40,7 @@ func NewCollector(s *store.Store) *Collector {
 		lastDuration: prometheus.NewDesc("pulse_last_duration_seconds", "Duration of the last completed run.", labels, nil),
 		runs:         prometheus.NewDesc("pulse_runs_total", "Total runs by terminal status.", []string{"monitor", "project", "status"}, nil),
 		info:         prometheus.NewDesc("pulse_monitor_info", "Monitor registration info; constant 1.", []string{"monitor", "project", "severity"}, nil),
+		failing:      prometheus.NewDesc("pulse_monitor_failing", "Whether the monitor's latest failure is newer than its latest success (1) or not (0).", labels, nil),
 	}
 }
 
@@ -46,7 +48,7 @@ func NewCollector(s *store.Store) *Collector {
 func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 	for _, d := range []*prometheus.Desc{
 		c.lastSuccess, c.lastStart, c.lastFailure, c.nextExpected,
-		c.grace, c.maxRuntime, c.lastDuration, c.runs, c.info,
+		c.grace, c.maxRuntime, c.lastDuration, c.runs, c.info, c.failing,
 	} {
 		ch <- d
 	}
@@ -90,6 +92,11 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 			gauge(c.maxRuntime, float64(m.MaxRuntimeSeconds))
 		}
 		gauge(c.lastDuration, m.LastDuration)
+		failing := 0.0
+		if m.LastFailure > m.LastSuccess {
+			failing = 1.0
+		}
+		gauge(c.failing, failing)
 		ch <- prometheus.MustNewConstMetric(c.runs, prometheus.CounterValue, float64(m.RunsOK), m.Slug, m.Project, "ok")
 		ch <- prometheus.MustNewConstMetric(c.runs, prometheus.CounterValue, float64(m.RunsFail), m.Slug, m.Project, "fail")
 	}
