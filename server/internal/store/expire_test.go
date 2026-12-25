@@ -16,7 +16,7 @@ func TestExpireSkipsLongIntervalNotYetDue(t *testing.T) {
 	// after the registration) — well inside a 30d sweep.
 	s.now = func() time.Time { return base.Add(-31 * 24 * time.Hour) }
 	nextDue := base.Add(-29 * 24 * time.Hour).Unix()
-	if _, err := s.Apply("monthly", CheckIn{Status: StatusRegister, NextExpectedAt: nextDue}); err != nil {
+	if _, err := s.Apply("monthly", Scope{Wildcard: true}, CheckIn{Status: StatusRegister, NextExpectedAt: nextDue}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -40,11 +40,11 @@ func TestStartAdvancesNextExpected(t *testing.T) {
 	fixed := time.Unix(1_700_000_000, 0)
 	s.now = func() time.Time { return fixed }
 
-	if _, err := s.Apply("job", CheckIn{Status: StatusRegister, IntervalSeconds: 300}); err != nil {
+	if _, err := s.Apply("job", Scope{Wildcard: true}, CheckIn{Status: StatusRegister, IntervalSeconds: 300}); err != nil {
 		t.Fatal(err)
 	}
 	nextRun := fixed.Unix() + 300 // clients send the following run's time on start
-	m, err := s.Apply("job", CheckIn{Status: StatusStart, NextExpectedAt: nextRun})
+	m, err := s.Apply("job", Scope{Wildcard: true}, CheckIn{Status: StatusStart, NextExpectedAt: nextRun})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,7 @@ func TestExpireReapsTrulyStale(t *testing.T) {
 
 	s.now = func() time.Time { return base.Add(-90 * 24 * time.Hour) }
 	pastDue := base.Add(-89 * 24 * time.Hour).Unix() // due 89d before now, too
-	if _, err := s.Apply("dead", CheckIn{Status: StatusOK, NextExpectedAt: pastDue}); err != nil {
+	if _, err := s.Apply("dead", Scope{Wildcard: true}, CheckIn{Status: StatusOK, NextExpectedAt: pastDue}); err != nil {
 		t.Fatal(err)
 	}
 

@@ -540,3 +540,15 @@ func TestLiveClientBodiesAreAccepted(t *testing.T) {
 		}
 	}
 }
+
+// Only PULSE_TOKEN may be a wildcard. A pair that lost its project must not become one.
+func TestTokenPairWithoutProjectIsIgnored(t *testing.T) {
+	ts, _ := newTestServer(t, NewAuthenticator("", map[string]string{"orphan": "", "tok": "p"}), false)
+	for token, want := range map[string]int{"orphan": http.StatusUnauthorized, "tok": http.StatusNoContent} {
+		resp := post(t, ts, "job", token, `{"status":"ok"}`)
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Errorf("%s: status %d, want %d", token, resp.StatusCode, want)
+		}
+	}
+}

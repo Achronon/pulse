@@ -19,11 +19,10 @@ import (
 	"github.com/Achronon/pulse/server/internal/store"
 )
 
-// tokenEntry binds a bearer token to a project. A project of "" is a wildcard
-// token that may act for any project (and trusts the request's project field).
+// tokenEntry binds a bearer token to what it may write to.
 type tokenEntry struct {
-	token   string
-	project string
+	token string
+	scope store.Scope
 }
 
 // Authenticator validates bearer tokens in constant time.
@@ -32,16 +31,17 @@ type Authenticator struct {
 }
 
 // NewAuthenticator builds an authenticator from an optional single wildcard
-// token and a map of token->project pairs.
+// token and a map of token->project pairs. A pair without a project is ignored: only
+// single may be a wildcard.
 func NewAuthenticator(single string, pairs map[string]string) *Authenticator {
 	a := &Authenticator{}
 	for tok, proj := range pairs {
-		if tok != "" {
-			a.entries = append(a.entries, tokenEntry{token: tok, project: proj})
+		if tok != "" && proj != "" {
+			a.entries = append(a.entries, tokenEntry{token: tok, scope: store.Scope{Project: proj}})
 		}
 	}
 	if single != "" {
-		a.entries = append(a.entries, tokenEntry{token: single, project: ""})
+		a.entries = append(a.entries, tokenEntry{token: single, scope: store.Scope{Wildcard: true}})
 	}
 	return a
 }
@@ -50,15 +50,15 @@ func NewAuthenticator(single string, pairs map[string]string) *Authenticator {
 // (intended for local dev only).
 func (a *Authenticator) Enabled() bool { return len(a.entries) > 0 }
 
-// lookup returns the project bound to tok. It compares every entry without
+// lookup returns the scope bound to tok. It compares every entry without
 // short-circuiting to avoid leaking token length/prefix via timing.
-func (a *Authenticator) lookup(tok string) (project string, ok bool) {
+func (a *Authenticator) lookup(tok string) (scope store.Scope, ok bool) {
 	for _, e := range a.entries {
 		if subtle.ConstantTimeCompare([]byte(e.token), []byte(tok)) == 1 {
-			project, ok = e.project, true
+			scope, ok = e.scope, true
 		}
 	}
-	return project, ok
+	return scope, ok
 }
 
 // Server wires the store + authenticator into HTTP handlers.
@@ -254,13 +254,13 @@ func (s *Server) handleCheckin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	meta.slug = slug // only a valid slug is logged: it is short and plain
-	tokenProject, ok := s.authProject(r)
+	scope, ok := s.authorize(r)
 	if !ok {
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		refuse(http.StatusUnauthorized, metrics.OutcomeUnauthorized, "unauthorized", "unauthorized")
 		return
 	}
-	meta.project = tokenProject
+	meta.project = scope.Project
 
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 	dec.DisallowUnknownFields()
@@ -276,21 +276,18 @@ func (s *Server) handleCheckin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// A scoped token forces its project; a wildcard token trusts the request.
-	project := req.Project
-	if tokenProject != "" {
-		project = tokenProject
+	if scope.Wildcard {
+		meta.project = req.Project
 	}
-	meta.project = project
 
 	if !store.ValidStatus(req.Status) {
 		refuse(http.StatusBadRequest, metrics.OutcomeInvalid, "invalid_status", "invalid status")
 		return
 	}
 
-	_, err := s.store.Apply(slug, store.CheckIn{
+	_, err := s.store.Apply(slug, scope, store.CheckIn{
 		Status:            store.Status(req.Status),
-		Project:           project,
+		Project:           req.Project,
 		Severity:          req.Severity,
 		NextExpectedAt:    req.NextExpectedAt,
 		IntervalSeconds:   req.IntervalSeconds,
@@ -315,15 +312,15 @@ func (s *Server) handleCheckin(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// authProject returns the project a request is authorized for. When no token is
+// authorize returns what the caller of a request may write to. When no token is
 // configured it fails closed unless allowUnauth was explicitly set (dev only).
-func (s *Server) authProject(r *http.Request) (project string, ok bool) {
+func (s *Server) authorize(r *http.Request) (scope store.Scope, ok bool) {
 	if !s.auth.Enabled() {
-		return "", s.allowUnauth
+		return store.Scope{Wildcard: true}, s.allowUnauth
 	}
 	tok, found := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !found {
-		return "", false
+		return store.Scope{}, false
 	}
 	return s.auth.lookup(tok)
 }

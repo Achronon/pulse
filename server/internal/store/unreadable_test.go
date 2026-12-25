@@ -34,7 +34,7 @@ var unreadableRows = map[string]string{
 
 func TestListIsolatesUnreadableRows(t *testing.T) {
 	s := newTestStore(t)
-	if _, err := s.Apply("good", CheckIn{Status: StatusOK, Project: "p"}); err != nil {
+	if _, err := s.Apply("good", Scope{Project: "p"}, CheckIn{Status: StatusOK, Project: "p"}); err != nil {
 		t.Fatal(err)
 	}
 	for slug, raw := range unreadableRows {
@@ -57,7 +57,7 @@ func TestListIsolatesUnreadableRows(t *testing.T) {
 func TestUnknownFieldStaysReadable(t *testing.T) {
 	s := newTestStore(t)
 	s.now = func() time.Time { return time.Unix(1_700_000_100, 0) }
-	putRaw(t, s, "job", `{"slug":"job","project":"p","last_seen":1700000000,"added_later":{"a":1}}`)
+	putRaw(t, s, "job", `{"slug":"job","project":"p","last_seen":1700000000,"next_expected":0,"added_later":{"a":1}}`)
 	if m, found, err := s.Get("job"); err != nil || !found || m.Project != "p" {
 		t.Fatalf("Get = %+v, %v, %v", m, found, err)
 	}
@@ -67,7 +67,7 @@ func TestUnknownFieldStaysReadable(t *testing.T) {
 }
 
 // Renaming a stored field makes old rows read as zero without an error. Pin the
-// names: a rename needs a migration, not an edit of this list.
+// names: adding one is fine, but a rename or a new type needs a migration.
 func TestStoredFieldNames(t *testing.T) {
 	raw, err := json.Marshal(Monitor{})
 	if err != nil {
@@ -83,8 +83,8 @@ func TestStoredFieldNames(t *testing.T) {
 	}
 	sort.Strings(got)
 	want := []string{
-		"grace_seconds", "interval_seconds", "last_duration", "last_failure", "last_seen",
-		"last_start", "last_success", "max_runtime_seconds", "next_expected", "project",
+		"grace_seconds", "interval_seconds", "last_duration", "last_failure", "last_outcome",
+		"last_seen", "last_start", "last_success", "max_runtime_seconds", "next_expected", "project",
 		"runs_fail", "runs_ok", "severity", "slug",
 	}
 	if !slices.Equal(got, want) {
@@ -92,86 +92,35 @@ func TestStoredFieldNames(t *testing.T) {
 	}
 }
 
-func TestCheckInWithScheduleRepairsUnreadableRow(t *testing.T) {
-	for slug, raw := range unreadableRows {
-		for _, c := range []CheckIn{
-			{Status: StatusRegister, Project: "p", IntervalSeconds: 60},
-			{Status: StatusOK, Project: "p", IntervalSeconds: 60},
-			{Status: StatusStart, Project: "p", NextExpectedAt: 1_800_000_000},
-		} {
-			t.Run(slug+"/"+string(c.Status), func(t *testing.T) {
-				s := newTestStore(t)
-				putRaw(t, s, slug, raw)
-				if _, err := s.Apply(slug, c); err != nil {
-					t.Fatal(err)
-				}
-				m, _, err := s.Get(slug)
-				if err != nil {
-					t.Fatalf("still unreadable: %v", err)
-				}
-				if m.Slug != slug || m.Project != "p" || m.NextExpected == 0 {
-					t.Errorf("repaired monitor = %+v", m)
-				}
-			})
+// The write rights and repairs of damaged rows are tested over HTTP, in the api package.
+func TestGetReturnsTheReadableFieldsOfADamagedRow(t *testing.T) {
+	s := newTestStore(t)
+	putRaw(t, s, "owned", wrongType)
+	m, found, err := s.Get("owned")
+	if !found || !errors.Is(err, ErrUnreadable) || m.Project != "p" || m.GraceSeconds != 30 {
+		t.Errorf("Get = %+v, %v, %v", m, found, err)
+	}
+}
+
+func TestFailing(t *testing.T) {
+	for name, tc := range map[string]struct {
+		m    Monitor
+		want bool
+	}{
+		"outcome fail beats the times":     {Monitor{LastOutcome: StatusFail, LastSuccess: 20, LastFailure: 10}, true},
+		"outcome ok beats the times":       {Monitor{LastOutcome: StatusOK, LastSuccess: 10, LastFailure: 20}, false},
+		"no outcome, never ran":            {Monitor{}, false},
+		"no outcome, only ok":              {Monitor{LastSuccess: 10}, false},
+		"no outcome, only fail":            {Monitor{LastFailure: 10}, true},
+		"no outcome, fail is newer":        {Monitor{LastSuccess: 10, LastFailure: 20}, true},
+		"no outcome, ok is newer":          {Monitor{LastSuccess: 20, LastFailure: 10}, false},
+		"no outcome, same second":          {Monitor{LastSuccess: 10, LastFailure: 10}, true},
+		"unknown outcome falls back":       {Monitor{LastOutcome: "later", LastSuccess: 10, LastFailure: 20}, true},
+		"unknown outcome falls back to ok": {Monitor{LastOutcome: "later", LastSuccess: 20, LastFailure: 10}, false},
+	} {
+		if got := tc.m.Failing(); got != tc.want {
+			t.Errorf("%s: %v, want %v", name, got, tc.want)
 		}
-	}
-}
-
-func TestRepairKeepsReadableFields(t *testing.T) {
-	s := newTestStore(t)
-	putRaw(t, s, "owned", wrongType)
-	m, err := s.Apply("owned", CheckIn{Status: StatusOK, Project: "p", IntervalSeconds: 60})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if m.GraceSeconds != 30 {
-		t.Errorf("grace = %d, want the stored 30", m.GraceSeconds)
-	}
-}
-
-// A bare ping carries no schedule. Saving it would leave a monitor that looks fine
-// and can never become late.
-func TestBarePingDoesNotRepair(t *testing.T) {
-	s := newTestStore(t)
-	putRaw(t, s, "owned", wrongType)
-	if _, err := s.Apply("owned", CheckIn{Status: StatusOK, Project: "p"}); !errors.Is(err, ErrUnreadable) {
-		t.Fatalf("err = %v, want ErrUnreadable", err)
-	}
-	if _, unreadable, _ := s.List(); unreadable != 1 {
-		t.Errorf("unreadable = %d, want 1", unreadable)
-	}
-}
-
-func TestRepairKeepsOwnership(t *testing.T) {
-	s := newTestStore(t)
-	putRaw(t, s, "owned", wrongType)
-	_, err := s.Apply("owned", CheckIn{Status: StatusRegister, Project: "other", IntervalSeconds: 60})
-	if !errors.Is(err, ErrProjectMismatch) {
-		t.Fatalf("err = %v, want ErrProjectMismatch", err)
-	}
-}
-
-func TestSweepAndUnreadableRows(t *testing.T) {
-	s := newTestStore(t)
-	putRaw(t, s, "owned", wrongType) // last_seen 1_700_000_000
-	putRaw(t, s, "garbage", "not json")
-
-	s.now = func() time.Time { return time.Unix(1_700_000_000, 0).Add(time.Hour) }
-	res, err := s.ExpireOlderThan(24 * time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(res.Expired) != 0 || !slices.Equal(res.Unreadable, []string{"garbage", "owned"}) {
-		t.Fatalf("inside the TTL: %+v, want both rows kept and reported", res)
-	}
-
-	s.now = func() time.Time { return time.Unix(1_700_000_000, 0).Add(48 * time.Hour) }
-	res, err = s.ExpireOlderThan(24 * time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(res.Expired) != 1 || res.Expired[0].Slug != "owned" || !slices.Equal(res.Unreadable, []string{"garbage"}) {
-		t.Fatalf("past the TTL: %+v, want owned expired and garbage kept", res)
 	}
 }
 
@@ -181,7 +130,7 @@ func TestUnreadableRowSurvivesReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Apply("good", CheckIn{Status: StatusOK, Project: "p"}); err != nil {
+	if _, err := s.Apply("good", Scope{Project: "p"}, CheckIn{Status: StatusOK, Project: "p"}); err != nil {
 		t.Fatal(err)
 	}
 	putRaw(t, s, "owned", wrongType)

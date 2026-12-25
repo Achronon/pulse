@@ -12,7 +12,7 @@ root=$PWD
 
 # Lowest accepted statement coverage, in percent. Raise a floor when coverage goes
 # up. Lowering one needs a reason in the PR.
-server_floor=78
+server_floor=81
 go_floor=80
 python_floor=91
 nest_floor=92

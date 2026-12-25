@@ -41,7 +41,7 @@ func NewCollector(s *store.Store) *Collector {
 		lastDuration: prometheus.NewDesc("pulse_last_duration_seconds", "Duration of the last completed run.", labels, nil),
 		runs:         prometheus.NewDesc("pulse_runs_total", "Total runs by terminal status.", []string{"monitor", "project", "status"}, nil),
 		info:         prometheus.NewDesc("pulse_monitor_info", "Monitor registration info; constant 1.", []string{"monitor", "project", "severity"}, nil),
-		failing:      prometheus.NewDesc("pulse_monitor_failing", "Whether the monitor's latest failure is newer than its latest success (1) or not (0).", labels, nil),
+		failing:      prometheus.NewDesc("pulse_monitor_failing", "Whether the monitor's last finished run failed (1) or not (0).", labels, nil),
 		unreadable:   prometheus.NewDesc("pulse_store_unreadable_rows", "Stored monitor rows that cannot be read. Their monitors are missing from all other series.", nil, nil),
 	}
 }
@@ -99,7 +99,7 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 		// A failed run still moves next_expected, so a job that fails every time never
 		// becomes late. This stays 1 until the job succeeds.
 		failing := 0.0
-		if m.LastFailure > m.LastSuccess {
+		if m.Failing() {
 			failing = 1
 		}
 		gauge(c.failing, failing)

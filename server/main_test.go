@@ -132,7 +132,7 @@ func TestSweepNamesExpiredMonitorsAndRecordsSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.Apply("stale-job", store.CheckIn{Status: store.StatusRegister, Project: "ops"}); err != nil {
+	if _, err := st.Apply("stale-job", store.Scope{Project: "ops"}, store.CheckIn{Status: store.StatusRegister, Project: "ops"}); err != nil {
 		t.Fatal(err)
 	}
 	reg := prometheus.NewRegistry()
@@ -169,5 +169,16 @@ func TestSweepNamesExpiredMonitorsAndRecordsSuccess(t *testing.T) {
 	}
 	if !strings.Contains(logBuf.String(), "expiry sweep failed") {
 		t.Errorf("failed sweep was not logged: %s", logBuf.String())
+	}
+}
+
+// A typo in PULSE_TTL must not turn into a TTL of zero, which would expire monitors.
+func TestEnvDurationFallsBackOnABadValue(t *testing.T) {
+	const def = 30 * 24 * time.Hour
+	for value, want := range map[string]time.Duration{"": def, "30 days": def, "720": def, "48h": 48 * time.Hour} {
+		t.Setenv("PULSE_TTL", value)
+		if got := envDuration("PULSE_TTL", def); got != want {
+			t.Errorf("PULSE_TTL=%q: %v, want %v", value, got, want)
+		}
 	}
 }

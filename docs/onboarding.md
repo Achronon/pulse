@@ -18,7 +18,8 @@ with the project name — `empera-booking-expiry`, `birrday-digest`, `ops-rule-r
 A scoped token may only write to monitors in its own project. It can create a new
 monitor, which then belongs to that project. A monitor without a project exists only when
 the wildcard token (`PULSE_TOKEN`) created it without naming one, and only the wildcard
-token may write to it. A refused write gets `403`.
+token may write to it or give it a project. It cannot move a monitor from one project to
+another. A refused write gets `403`.
 
 ## 2. Get a token
 
@@ -125,7 +126,9 @@ Generic over the `monitor` label (no new rule per job):
 Day-1 severity is `warning`; raise to `critical`/paging once a monitor has soaked.
 
 A failed run also moves `next_expected`, so a job that fails every time never becomes
-late. `pulse_monitor_failing` is 1 from a failure until the next success.
+late. `pulse_monitor_failing` is 1 from a failure until the next success. For a monitor
+that has not finished a run since this server version was deployed, the two timestamps
+decide, and a tie counts as failing.
 
 ### Metrics about pulse itself
 
@@ -138,9 +141,17 @@ late. `pulse_monitor_failing` is 1 from a failure until the next success.
 | `pulse_last_successful_sweep_timestamp_seconds` | last expiry sweep that worked; it runs at start and every hour |
 | `pulse_build_info{revision}` | commit the running server was built from |
 
-An unreadable row is repaired by the next check-in from its own project that carries
-`next_expected_at` or `interval_seconds`, or by a `register`. A bare
-`{"status":"ok"}` gets `500` until then.
+### A damaged monitor row
+
+- **The project is readable:** the next check-in with that project's token repairs it.
+  If the schedule, grace, max runtime or severity is damaged, the check-in must carry
+  that value or be a `register`; otherwise it gets `500`. This way no alert is switched
+  off quietly.
+- **The project is not readable:** project tokens get `403`, because nobody can prove
+  whose monitor it is. Set `PULSE_TOKEN`, send one `register` that names the `project`
+  and the whole schedule, and remove the token again.
+- The expiry sweep never deletes a row whose age it cannot read. It logs the slug every
+  hour.
 
 ## 6. Decommissioning
 

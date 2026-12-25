@@ -25,7 +25,7 @@ func TestCollectorAlwaysEmitsGraceAndLastSuccess(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 
-	if _, err := st.Apply("job", store.CheckIn{Status: store.StatusStart, Project: "p", IntervalSeconds: 60}); err != nil {
+	if _, err := st.Apply("job", store.Scope{Project: "p"}, store.CheckIn{Status: store.StatusStart, Project: "p", IntervalSeconds: 60}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -70,7 +70,7 @@ func TestCollectorEmitsSeverityOnlyOnInfo(t *testing.T) {
 	t.Cleanup(func() { _ = st.Close() })
 
 	severity := store.SeverityCritical
-	if _, err := st.Apply("job", store.CheckIn{Status: store.StatusRegister, Project: "p", Severity: &severity}); err != nil {
+	if _, err := st.Apply("job", store.Scope{Project: "p"}, store.CheckIn{Status: store.StatusRegister, Project: "p", Severity: &severity}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -108,11 +108,11 @@ func TestCollectorEmitsMonitorFailing(t *testing.T) {
 	}
 
 	// Never failed (ok only) -> 0
-	if _, err := st.Apply("healthy", store.CheckIn{Status: store.StatusOK, Project: "p", IntervalSeconds: 60}); err != nil {
+	if _, err := st.Apply("healthy", store.Scope{Project: "p"}, store.CheckIn{Status: store.StatusOK, Project: "p", IntervalSeconds: 60}); err != nil {
 		t.Fatal(err)
 	}
 	// Never succeeded, failed -> LastFailure > 0 == LastFailure > LastSuccess -> 1, and NextExpected preserved
-	if _, err := st.Apply("never-ok-fail", store.CheckIn{Status: store.StatusFail, Project: "p", IntervalSeconds: 120}); err != nil {
+	if _, err := st.Apply("never-ok-fail", store.Scope{Project: "p"}, store.CheckIn{Status: store.StatusFail, Project: "p", IntervalSeconds: 120}); err != nil {
 		t.Fatal(err)
 	}
 	// Close store briefly to seed exact timestamps for failing-after-success and recovered-after-failure
@@ -222,7 +222,7 @@ func TestCollectorEmitsMonitorFailing(t *testing.T) {
 		"never-ok-fail":    1,
 		"failing-after-ok": 1,
 		"recovered":        0,
-		"same-second":      0,
+		"same-second":      1, // no stored outcome, so the order is unknown; see Monitor.Failing
 	}
 	if len(got) != len(want) {
 		t.Fatalf("got %d series, want %d: %v", len(got), len(want), got)
@@ -241,7 +241,7 @@ func TestScrapeSurvivesUnreadableRow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.Apply("good", store.CheckIn{Status: store.StatusOK, Project: "p"}); err != nil {
+	if _, err := st.Apply("good", store.Scope{Project: "p"}, store.CheckIn{Status: store.StatusOK, Project: "p"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Close(); err != nil {
