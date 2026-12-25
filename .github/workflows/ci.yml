@@ -18,9 +18,6 @@ jobs:
   server:
     name: Go server
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: server
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,14 +29,11 @@ jobs:
           cache-dependency-path: server/go.sum
 
       - name: Vet and test
-        run: go vet ./... && go test -race ./...
+        run: scripts/check.sh server
 
   client-go:
     name: Go client
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: clients/go
     steps:
       - uses: actions/checkout@v4
         with:
@@ -51,14 +45,11 @@ jobs:
           cache-dependency-path: clients/go/go.sum
 
       - name: Vet and test
-        run: go vet ./... && go test -race ./...
+        run: scripts/check.sh go
 
   client-python:
     name: Python client
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: clients/python
     steps:
       - uses: actions/checkout@v4
         with:
@@ -69,17 +60,11 @@ jobs:
           python-version: '3.12'
 
       - name: Install and test
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e '.[dev]'
-          pytest
+        run: scripts/check.sh python
 
   client-nest:
     name: Nest client
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: clients/nest
     steps:
       - uses: actions/checkout@v4
         with:
@@ -92,7 +77,4 @@ jobs:
           cache-dependency-path: clients/nest/package-lock.json
 
       - name: Install, build, and test
-        run: |
-          npm ci
-          npm run build
-          npm test
+        run: scripts/check.sh nest

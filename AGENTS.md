@@ -32,11 +32,21 @@ kb/              repo-mode knowledge base (plans/active, decisions, active.md)
 - Schedule: clients compute `next_expected_at` from their own cron expr and push it
   (server does no cron parsing). Simple jobs may push `interval_seconds` instead.
 
-## Build / test (server)
+## Check before you push
+
+```
+scripts/check.sh              # every CI gate: server, Go, Python and Nest clients
+scripts/check.sh server nest  # only the named gates
+```
+
+The four jobs in `.github/workflows/ci.yml` call this script. Change a gate in the
+script, not in the workflow. CI pins Go, Python and Node; the script uses the versions on
+your PATH.
+
+## Build (server)
 
 ```
 cd server
-go test ./...
 go build .
 docker build -t pulse:dev .
 ```
