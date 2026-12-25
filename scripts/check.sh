@@ -12,7 +12,7 @@ root=$PWD
 
 # Lowest accepted statement coverage, in percent. Raise a floor when coverage goes
 # up. Lowering one needs a reason in the PR.
-server_floor=68
+server_floor=78
 go_floor=80
 python_floor=91
 nest_floor=92
@@ -66,8 +66,8 @@ server() (
 )
 
 image() (
-  docker build --quiet --tag pulse:check server
-  scripts/smoke-image.sh pulse:check
+  docker build --quiet --build-arg REVISION=check --tag pulse:check server
+  scripts/smoke-image.sh pulse:check check
 )
 
 go_client() (

@@ -44,3 +44,42 @@ func TestNegativeValuesRejected(t *testing.T) {
 		}
 	}
 }
+
+// HLM-1070: a scoped check-in must not claim a monitor that has no project. It
+// would relabel the monitor and could clear its schedule, which turns off the late
+// and hung alerts without a trace.
+func TestScopedWriteToProjectlessMonitorRejected(t *testing.T) {
+	s := newTestStore(t)
+	before, err := s.Apply("no-project", CheckIn{Status: StatusRegister, IntervalSeconds: 60, GraceSeconds: 30, MaxRuntimeSeconds: 90})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []Status{StatusRegister, StatusStart, StatusOK, StatusFail} {
+		if _, err := s.Apply("no-project", CheckIn{Status: status, Project: "b"}); !errors.Is(err, ErrProjectMismatch) {
+			t.Errorf("%s: got %v, want ErrProjectMismatch", status, err)
+		}
+	}
+	after, _, err := s.Get("no-project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Errorf("monitor changed:\nbefore %+v\nafter  %+v", before, after)
+	}
+
+	// The wildcard token keeps its rights, including giving the monitor a project.
+	if _, err := s.Apply("no-project", CheckIn{Status: StatusOK}); err != nil {
+		t.Errorf("wildcard write: %v", err)
+	}
+}
+
+func TestScopedWriteCreatesNewMonitor(t *testing.T) {
+	s := newTestStore(t)
+	m, err := s.Apply("brand-new", CheckIn{Status: StatusStart, Project: "b", IntervalSeconds: 60})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Project != "b" || m.NextExpected == 0 {
+		t.Errorf("new monitor = %+v", m)
+	}
+}

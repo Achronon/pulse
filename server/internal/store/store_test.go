@@ -216,11 +216,11 @@ func TestExpireOlderThan(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	n, err := s.ExpireOlderThan(24 * time.Hour)
+	sweep, err := s.ExpireOlderThan(24 * time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n != 1 {
+	if n := len(sweep.Expired); n != 1 {
 		t.Fatalf("expired %d, want 1", n)
 	}
 	if _, found, _ := s.Get("stale"); found {

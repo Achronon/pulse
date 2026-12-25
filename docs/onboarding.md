@@ -15,7 +15,10 @@ dumb. (Design: [`kb/plans/active/0001-pulse-heartbeat-monitoring-primitive.md`](
 
 Slugs are global and **namespaced by project**: `^[a-z0-9][a-z0-9-]{0,63}$`, prefixed
 with the project name — `empera-booking-expiry`, `birrday-digest`, `ops-rule-regen`.
-A scoped token may only write to monitors in its own project.
+A scoped token may only write to monitors in its own project. It can create a new
+monitor, which then belongs to that project. A monitor without a project exists only when
+the wildcard token (`PULSE_TOKEN`) created it without naming one, and only the wildcard
+token may write to it. A refused write gets `403`.
 
 ## 2. Get a token
 
@@ -120,6 +123,24 @@ Generic over the `monitor` label (no new rule per job):
 - **PulseMonitorFailed** — a `fail` was reported.
 
 Day-1 severity is `warning`; raise to `critical`/paging once a monitor has soaked.
+
+A failed run also moves `next_expected`, so a job that fails every time never becomes
+late. `pulse_monitor_failing` is 1 from a failure until the next success.
+
+### Metrics about pulse itself
+
+| metric | meaning |
+|---|---|
+| `pulse_checkins_total{outcome}` | requests by outcome: `ok`, `unauthorized`, `invalid`, `forbidden`, `store_error` |
+| `pulse_store_write_errors_total` | check-ins lost because the store could not save them |
+| `pulse_store_unreadable_rows` | stored monitors that cannot be read, so nothing watches them |
+| `pulse_monitors_expired_total` | monitors removed by the expiry sweep; the log names each one |
+| `pulse_last_successful_sweep_timestamp_seconds` | last expiry sweep that worked; it runs at start and every hour |
+| `pulse_build_info{revision}` | commit the running server was built from |
+
+An unreadable row is repaired by the next check-in from its own project that carries
+`next_expected_at` or `interval_seconds`, or by a `register`. A bare
+`{"status":"ok"}` gets `500` until then.
 
 ## 6. Decommissioning
 

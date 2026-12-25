@@ -21,11 +21,11 @@ func TestExpireSkipsLongIntervalNotYetDue(t *testing.T) {
 	}
 
 	s.now = func() time.Time { return base }
-	n, err := s.ExpireOlderThan(30 * 24 * time.Hour)
+	sweep, err := s.ExpireOlderThan(30 * 24 * time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n != 0 {
+	if n := len(sweep.Expired); n != 0 {
 		t.Fatalf("expired %d, want 0 (not yet TTL past due)", n)
 	}
 	if _, found, _ := s.Get("monthly"); !found {
@@ -68,11 +68,11 @@ func TestExpireReapsTrulyStale(t *testing.T) {
 	}
 
 	s.now = func() time.Time { return base }
-	n, err := s.ExpireOlderThan(30 * 24 * time.Hour)
+	sweep, err := s.ExpireOlderThan(30 * 24 * time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n != 1 {
+	if n := len(sweep.Expired); n != 1 {
 		t.Fatalf("expired %d, want 1", n)
 	}
 	if _, found, _ := s.Get("dead"); found {

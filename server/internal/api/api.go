@@ -2,13 +2,20 @@
 package api
 
 import (
+	"context"
+	"crypto/rand"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
+	"github.com/Achronon/pulse/server/internal/metrics"
 	"github.com/Achronon/pulse/server/internal/store"
 )
 
@@ -59,21 +66,166 @@ type Server struct {
 	store       *store.Store
 	auth        *Authenticator
 	allowUnauth bool
+	metrics     *metrics.Server
 }
 
 // New returns a Server. allowUnauth must be set explicitly (dev only) to permit
 // unauthenticated check-ins when no token is configured; otherwise the endpoint
 // fails closed.
-func New(s *store.Store, a *Authenticator, allowUnauth bool) *Server {
-	return &Server{store: s, auth: a, allowUnauth: allowUnauth}
+func New(s *store.Store, a *Authenticator, allowUnauth bool, m *metrics.Server) *Server {
+	return &Server{store: s, auth: a, allowUnauth: allowUnauth, metrics: m}
 }
 
-// RegisterRoutes attaches the check-in and health handlers to mux.
+// RegisterRoutes attaches the check-in and health handlers to mux. Wrap the finished
+// mux in RequestLogging.
 func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/checkin/{slug}", s.handleCheckin)
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
+	mux.HandleFunc("GET /healthz", s.handleHealthz)
+}
+
+// handleHealthz fails when the store cannot be read, so Kubernetes restarts the pod.
+// Failed writes show up in pulse_store_write_errors_total instead.
+func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+	if err := s.store.Ping(); err != nil {
+		slog.Error("healthz: store cannot be read", "err", err)
+		http.Error(w, "store unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+type requestMetaKey struct{}
+
+// requestMeta is what a handler tells RequestLogging about a request.
+type requestMeta struct {
+	isCheckin bool
+	slug      string
+	project   string
+	errReason string
+}
+
+func metaFromContext(ctx context.Context) *requestMeta {
+	if m, ok := ctx.Value(requestMetaKey{}).(*requestMeta); ok {
+		return m
+	}
+	return &requestMeta{}
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status      int
+	wroteHeader bool
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	if !r.wroteHeader {
+		r.status = code
+		r.wroteHeader = true
+		r.ResponseWriter.WriteHeader(code)
+	}
+}
+
+func (r *statusRecorder) Write(p []byte) (int, error) {
+	if !r.wroteHeader {
+		r.status = http.StatusOK
+		r.wroteHeader = true
+	}
+	return r.ResponseWriter.Write(p)
+}
+
+func (r *statusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
+}
+
+// RequestLogging attaches or echoes a bounded X-Request-ID on every HTTP response
+// and logs structured JSON for every check-in request and any status >= 400
+// response without leaking Authorization headers or bearer tokens. Everything the
+// caller controls is cut to a fixed length, because callers need no token to be logged.
+func RequestLogging(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		reqID := resolveRequestID(r.Header.Get("X-Request-ID"))
+		meta := &requestMeta{}
+		w.Header().Set("X-Request-ID", reqID)
+
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		ctx := context.WithValue(r.Context(), requestMetaKey{}, meta)
+		next.ServeHTTP(rec, r.WithContext(ctx))
+
+		if !meta.isCheckin && rec.status < http.StatusBadRequest {
+			return
+		}
+
+		level := slog.LevelInfo
+		if rec.status >= http.StatusInternalServerError {
+			level = slog.LevelError
+		} else if rec.status >= http.StatusBadRequest {
+			level = slog.LevelWarn
+		}
+
+		durationMs := float64(time.Since(start).Microseconds()) / 1000.0
+		attrs := make([]slog.Attr, 0, 8)
+		attrs = append(attrs,
+			slog.String("request_id", reqID),
+			slog.String("method", clip(r.Method, 16)),
+			slog.String("path", clip(r.URL.Path, 128)),
+		)
+		if meta.isCheckin || meta.slug != "" {
+			attrs = append(attrs, slog.String("slug", meta.slug))
+		}
+		if meta.isCheckin || meta.project != "" {
+			attrs = append(attrs, slog.String("project", clip(meta.project, 64)))
+		}
+		attrs = append(attrs,
+			slog.Int("status", rec.status),
+			slog.Float64("duration_ms", durationMs),
+		)
+		if rec.status >= http.StatusBadRequest {
+			errReason := meta.errReason
+			if errReason == "" {
+				errReason = fallbackErrorReason(rec.status)
+			}
+			attrs = append(attrs, slog.String("error", errReason))
+		}
+		slog.LogAttrs(r.Context(), level, "http_request", attrs...)
 	})
+}
+
+func clip(s string, n int) string { return s[:min(len(s), n)] }
+
+func resolveRequestID(raw string) string {
+	if validRequestID(raw) {
+		return raw
+	}
+	return generateRequestID()
+}
+
+func validRequestID(s string) bool {
+	if len(s) == 0 || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b < 0x21 || b > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+func generateRequestID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 16)
+	}
+	return hex.EncodeToString(b[:])
+}
+
+func fallbackErrorReason(status int) string {
+	if text := http.StatusText(status); text != "" {
+		return strings.ToLower(strings.ReplaceAll(text, " ", "_"))
+	}
+	return "http_error"
 }
 
 type checkinRequest struct {
@@ -88,33 +240,39 @@ type checkinRequest struct {
 }
 
 func (s *Server) handleCheckin(w http.ResponseWriter, r *http.Request) {
+	meta := metaFromContext(r.Context())
+	meta.isCheckin = true
+	refuse := func(code int, outcome, reason, message string) {
+		s.metrics.CheckIn(outcome)
+		meta.errReason = reason
+		http.Error(w, message, code)
+	}
+
 	slug := r.PathValue("slug")
 	if !store.ValidSlug(slug) {
-		http.Error(w, "invalid slug", http.StatusBadRequest)
+		refuse(http.StatusBadRequest, metrics.OutcomeInvalid, "invalid_slug", "invalid slug")
 		return
 	}
+	meta.slug = slug // only a valid slug is logged: it is short and plain
 	tokenProject, ok := s.authProject(r)
 	if !ok {
 		w.Header().Set("WWW-Authenticate", "Bearer")
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		refuse(http.StatusUnauthorized, metrics.OutcomeUnauthorized, "unauthorized", "unauthorized")
 		return
 	}
+	meta.project = tokenProject
 
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 	dec.DisallowUnknownFields()
 	var req checkinRequest
 	if err := dec.Decode(&req); err != nil {
-		http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
+		refuse(http.StatusBadRequest, metrics.OutcomeInvalid, "bad_request", "bad request: "+err.Error())
 		return
 	}
 	// Reject trailing data (e.g. `{...} garbage` or two concatenated objects) so a
 	// malformed body cannot smuggle a mutation past the field validation above.
 	if dec.Decode(&struct{}{}) != io.EOF {
-		http.Error(w, "unexpected trailing data", http.StatusBadRequest)
-		return
-	}
-	if !store.ValidStatus(req.Status) {
-		http.Error(w, "invalid status", http.StatusBadRequest)
+		refuse(http.StatusBadRequest, metrics.OutcomeInvalid, "trailing_data", "unexpected trailing data")
 		return
 	}
 
@@ -122,6 +280,12 @@ func (s *Server) handleCheckin(w http.ResponseWriter, r *http.Request) {
 	project := req.Project
 	if tokenProject != "" {
 		project = tokenProject
+	}
+	meta.project = project
+
+	if !store.ValidStatus(req.Status) {
+		refuse(http.StatusBadRequest, metrics.OutcomeInvalid, "invalid_status", "invalid status")
+		return
 	}
 
 	_, err := s.store.Apply(slug, store.CheckIn{
@@ -136,16 +300,18 @@ func (s *Server) handleCheckin(w http.ResponseWriter, r *http.Request) {
 	})
 	switch {
 	case err == nil:
+		s.metrics.CheckIn(metrics.OutcomeOK)
 		w.WriteHeader(http.StatusNoContent)
 	case errors.Is(err, store.ErrNegativeValue):
-		http.Error(w, "negative timing values not allowed", http.StatusBadRequest)
+		refuse(http.StatusBadRequest, metrics.OutcomeInvalid, "negative_value", "negative timing values not allowed")
 	case errors.Is(err, store.ErrInvalidSeverity):
-		http.Error(w, "invalid severity", http.StatusBadRequest)
+		refuse(http.StatusBadRequest, metrics.OutcomeInvalid, "invalid_severity", "invalid severity")
 	case errors.Is(err, store.ErrProjectMismatch):
-		// Slug is owned by another project — don't leak which; just forbid.
-		http.Error(w, "forbidden", http.StatusForbidden)
+		// The slug belongs to another project or to none. Don't leak which; just forbid.
+		refuse(http.StatusForbidden, metrics.OutcomeForbidden, "project_mismatch", "forbidden")
 	default:
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		slog.Error("check-in not saved", "slug", slug, "err", err)
+		refuse(http.StatusInternalServerError, metrics.OutcomeStoreError, "store_error", "internal error")
 	}
 }
 

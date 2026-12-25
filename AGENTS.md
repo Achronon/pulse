@@ -79,7 +79,10 @@ cd server && PULSE_ALLOW_UNAUTHENTICATED=true PULSE_DB=/tmp/pulse.db go run .
   rolls out the new `latest`. There is one replica that stops before the new one starts,
   and clients do not retry, so check-ins sent in those seconds are lost. Avoid the top
   of the hour.
+  `pulse_build_info` on `/metrics` shows the commit that is running.
 - **Server rollback:** revert the commit on `main`. The build then ships the old code.
+  Stored fields may be added but never renamed or retyped, so that an older server can
+  still read `pulse.db`.
 - **Nest client:** set `version` in `clients/nest/package.json` on `main`, then push the
   tag `pulse-nest-v<version>` on that commit. `publish-nest.yml` checks the package
   name, the version and that the commit is on `main`. It has not published yet; see

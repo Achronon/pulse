@@ -10,15 +10,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
 )
 
-// ErrProjectMismatch is returned when a check-in tries to mutate a monitor that
-// already belongs to a different project — a scoped token must not be able to
-// hijack or move another project's monitor by guessing its slug.
+// ErrProjectMismatch is returned when a scoped check-in tries to mutate an existing
+// monitor outside its project: one that belongs to another project, or one that has
+// no project. A scoped token must not be able to hijack or move a monitor by
+// guessing its slug.
 var ErrProjectMismatch = errors.New("monitor owned by a different project")
 
 // ErrNegativeValue is returned when a check-in carries a negative duration/timestamp.
@@ -28,6 +30,10 @@ var ErrNegativeValue = errors.New("negative timing value")
 // severity. Severity is emitted as a Prometheus label, so the accepted set is
 // deliberately closed to prevent unbounded label cardinality.
 var ErrInvalidSeverity = errors.New("invalid severity")
+
+// ErrUnreadable is returned when the stored row cannot be decoded and the check-in
+// carries too little to rebuild it.
+var ErrUnreadable = errors.New("stored monitor row is unreadable")
 
 var slugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
 
@@ -105,6 +111,23 @@ type CheckIn struct {
 
 var bucket = []byte("monitors")
 
+// decodeMonitor decodes the row stored under slug. On an error the returned monitor
+// still holds every field that could be read.
+//
+// Unknown and missing fields are fine. They are what a rollback or an upgrade leaves
+// behind, and calling such rows unreadable would blind every monitor at once.
+func decodeMonitor(slug string, raw []byte) (Monitor, error) {
+	var m Monitor
+	err := json.Unmarshal(raw, &m)
+	if err == nil && m.Slug != slug {
+		// Covers null and {}. Two rows with one slug would fail the whole scrape.
+		err = errors.New("slug does not match the row key")
+	}
+	m.Slug = slug
+	m.Severity = EffectiveSeverity(m.Severity)
+	return m, err
+}
+
 // Store is a bbolt-backed monitor store.
 type Store struct {
 	db  *bolt.DB
@@ -130,6 +153,11 @@ func Open(path string) (*Store, error) {
 // Close closes the underlying database.
 func (s *Store) Close() error { return s.db.Close() }
 
+// Ping reports whether the database can be read. It does not look at any monitor.
+func (s *Store) Ping() error {
+	return s.db.View(func(*bolt.Tx) error { return nil })
+}
+
 // Apply mutates (creating if absent) the monitor identified by slug per c, and
 // returns the resulting state. Schedule metadata fields are only overwritten when
 // provided (> 0), so a bare start/ok/fail ping does not clobber registration data.
@@ -145,21 +173,33 @@ func (s *Store) Apply(slug string, c CheckIn) (Monitor, error) {
 		return Monitor{}, ErrNegativeValue
 	}
 	var out Monitor
+	repaired := false
 	err := s.db.Update(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucket)
 		m := Monitor{Slug: slug}
 		if raw := b.Get([]byte(slug)); raw != nil {
-			if e := json.Unmarshal(raw, &m); e != nil {
-				return fmt.Errorf("unmarshal %s: %w", slug, e)
+			var e error
+			m, e = decodeMonitor(slug, raw)
+			claimable := false
+			if e != nil {
+				// Repair the row from a check-in that brings a schedule. A bare ping
+				// is refused: it would save a monitor that can never become late.
+				if c.Status != StatusRegister && c.NextExpectedAt == 0 && c.IntervalSeconds == 0 {
+					return fmt.Errorf("%w: %s", ErrUnreadable, slug)
+				}
+				repaired = true
+				// Without a readable owner nothing is left to protect, so the slug can
+				// be claimed like a new one. Otherwise its own job could not repair it.
+				claimable = m.Project == ""
+			}
+			// Ownership guard: a scoped check-in may only mutate a monitor of its own
+			// project. A monitor without a project belongs to the wildcard token, which
+			// sends an empty project and is exempt.
+			if c.Project != "" && m.Project != c.Project && !claimable {
+				return ErrProjectMismatch
 			}
 		}
 		m.Severity = EffectiveSeverity(m.Severity)
-		// Ownership guard: a check-in scoped to one project must not mutate a
-		// monitor that already belongs to another. (A wildcard/admin token sends
-		// an empty project and is exempt.)
-		if m.Project != "" && c.Project != "" && m.Project != c.Project {
-			return ErrProjectMismatch
-		}
 		now := s.now().Unix()
 		m.LastSeen = now
 		if c.Project != "" {
@@ -251,6 +291,9 @@ func (s *Store) Apply(slug string, c CheckIn) (Monitor, error) {
 		out = m
 		return b.Put([]byte(slug), raw)
 	})
+	if err == nil && repaired {
+		slog.Warn("repaired unreadable monitor row", "slug", slug, "project", out.Project)
+	}
 	return out, err
 }
 
@@ -264,67 +307,74 @@ func (s *Store) Get(slug string) (Monitor, bool, error) {
 			return nil
 		}
 		found = true
-		if err := json.Unmarshal(raw, &m); err != nil {
-			return err
-		}
-		m.Severity = EffectiveSeverity(m.Severity)
-		return nil
+		var e error
+		m, e = decodeMonitor(slug, raw)
+		return e
 	})
 	return m, found, err
 }
 
-// List returns all monitors.
-func (s *Store) List() ([]Monitor, error) {
-	var ms []Monitor
-	err := s.db.View(func(tx *bolt.Tx) error {
-		return tx.Bucket(bucket).ForEach(func(_, v []byte) error {
-			var m Monitor
-			if e := json.Unmarshal(v, &m); e != nil {
-				return e
+// List returns all readable monitors and the number of unreadable rows. One bad row
+// must not hide the others.
+func (s *Store) List() (ms []Monitor, unreadable int, err error) {
+	err = s.db.View(func(tx *bolt.Tx) error {
+		return tx.Bucket(bucket).ForEach(func(k, v []byte) error {
+			m, e := decodeMonitor(string(k), v)
+			if e != nil {
+				unreadable++
+				return nil
 			}
-			m.Severity = EffectiveSeverity(m.Severity)
 			ms = append(ms, m)
 			return nil
 		})
 	})
-	return ms, err
+	return ms, unreadable, err
 }
 
-// ExpireOlderThan removes monitors not seen within ttl and returns the count
-// removed. This is the TTL auto-expiry that stops decommissioned crons from
-// phantom-alerting forever.
-func (s *Store) ExpireOlderThan(ttl time.Duration) (int, error) {
+// Sweep is the result of one expiry sweep.
+type Sweep struct {
+	Expired    []Monitor // removed
+	Unreadable []string  // slugs of rows that could not be decoded and were kept
+}
+
+// ExpireOlderThan removes monitors not seen within ttl. This is the TTL auto-expiry
+// that stops decommissioned crons from phantom-alerting forever.
+//
+// An unreadable row expires by the same rule when its last_seen can still be read.
+// Otherwise it stays, and is reported, until a check-in repairs it. Deleting it would
+// drop a monitor whose job may be dead, without an alert.
+func (s *Store) ExpireOlderThan(ttl time.Duration) (Sweep, error) {
 	cutoff := s.now().Add(-ttl).Unix()
-	var removed int
+	var res Sweep
 	err := s.db.Update(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucket)
-		// Collect keys first — deleting during cursor iteration is unsafe.
-		var keys [][]byte
+		// Collect first: deleting during cursor iteration is unsafe.
 		c := b.Cursor()
 		for k, v := c.First(); k != nil; k, v = c.Next() {
-			var m Monitor
-			if e := json.Unmarshal(v, &m); e != nil {
-				continue
-			}
+			m, e := decodeMonitor(string(k), v)
 			// Reap only a monitor that is BOTH unseen for the TTL window AND past
 			// its next expected run by that window (or has no known schedule). This
 			// keeps long-interval jobs alive until well after they were actually
 			// due — e.g. a monthly cron must not be deleted a day before its next
 			// run by a 30d sweep, which would erase its series so a real miss can
 			// never alert.
-			if m.LastSeen < cutoff && (m.NextExpected == 0 || m.NextExpected < cutoff) {
-				kk := make([]byte, len(k))
-				copy(kk, k)
-				keys = append(keys, kk)
+			stale := m.LastSeen < cutoff && (m.NextExpected == 0 || m.NextExpected < cutoff)
+			switch {
+			case stale && (e == nil || m.LastSeen > 0):
+				res.Expired = append(res.Expired, m)
+			case e != nil:
+				res.Unreadable = append(res.Unreadable, string(k))
 			}
 		}
-		for _, k := range keys {
-			if e := b.Delete(k); e != nil {
+		for _, m := range res.Expired {
+			if e := b.Delete([]byte(m.Slug)); e != nil {
 				return e
 			}
-			removed++
 		}
 		return nil
 	})
-	return removed, err
+	if err != nil {
+		return Sweep{}, err
+	}
+	return res, nil
 }
