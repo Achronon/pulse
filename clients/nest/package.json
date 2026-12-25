@@ -51,6 +51,6 @@
     "@vitest/coverage-v8": "^4.1.12",
     "reflect-metadata": "^0.2.2",
     "typescript": "^5.4.0",
-    "vitest": "^4.1.12"
+    "vitest": "^5.1.2"
   }
 }
