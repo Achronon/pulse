@@ -23,6 +23,8 @@ type Collector struct {
 	lastDuration *prometheus.Desc
 	runs         *prometheus.Desc
 	info         *prometheus.Desc
+	failing      *prometheus.Desc
+	unreadable   *prometheus.Desc
 }
 
 // NewCollector builds a Collector reading from s.
@@ -39,6 +41,8 @@ func NewCollector(s *store.Store) *Collector {
 		lastDuration: prometheus.NewDesc("pulse_last_duration_seconds", "Duration of the last completed run.", labels, nil),
 		runs:         prometheus.NewDesc("pulse_runs_total", "Total runs by terminal status.", []string{"monitor", "project", "status"}, nil),
 		info:         prometheus.NewDesc("pulse_monitor_info", "Monitor registration info; constant 1.", []string{"monitor", "project", "severity"}, nil),
+		failing:      prometheus.NewDesc("pulse_monitor_failing", "Whether the monitor's last finished run failed (1) or not (0).", labels, nil),
+		unreadable:   prometheus.NewDesc("pulse_store_unreadable_rows", "Stored monitor rows that cannot be read. Their monitors are missing from all other series.", nil, nil),
 	}
 }
 
@@ -47,6 +51,7 @@ func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 	for _, d := range []*prometheus.Desc{
 		c.lastSuccess, c.lastStart, c.lastFailure, c.nextExpected,
 		c.grace, c.maxRuntime, c.lastDuration, c.runs, c.info,
+		c.failing, c.unreadable,
 	} {
 		ch <- d
 	}
@@ -54,11 +59,12 @@ func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 
 // Collect implements prometheus.Collector.
 func (c *Collector) Collect(ch chan<- prometheus.Metric) {
-	monitors, err := c.store.List()
+	monitors, unreadable, err := c.store.List()
 	if err != nil {
 		ch <- prometheus.NewInvalidMetric(c.info, err)
 		return
 	}
+	ch <- prometheus.MustNewConstMetric(c.unreadable, prometheus.GaugeValue, float64(unreadable))
 	for _, m := range monitors {
 		gauge := func(d *prometheus.Desc, v float64) {
 			ch <- prometheus.MustNewConstMetric(d, prometheus.GaugeValue, v, m.Slug, m.Project)
@@ -90,6 +96,13 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 			gauge(c.maxRuntime, float64(m.MaxRuntimeSeconds))
 		}
 		gauge(c.lastDuration, m.LastDuration)
+		// A failed run still moves next_expected, so a job that fails every time never
+		// becomes late. This stays 1 until the job succeeds.
+		failing := 0.0
+		if m.Failing() {
+			failing = 1
+		}
+		gauge(c.failing, failing)
 		ch <- prometheus.MustNewConstMetric(c.runs, prometheus.CounterValue, float64(m.RunsOK), m.Slug, m.Project, "ok")
 		ch <- prometheus.MustNewConstMetric(c.runs, prometheus.CounterValue, float64(m.RunsFail), m.Slug, m.Project, "fail")
 	}

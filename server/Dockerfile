@@ -5,7 +5,9 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /pulse .
+# The commit, reported as pulse_build_info. The build context has no .git to read.
+ARG REVISION=unknown
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.revision=${REVISION}" -o /pulse .
 
 FROM gcr.io/distroless/static-debian13:nonroot
 COPY --from=build /pulse /pulse

@@ -2,9 +2,12 @@
 # Starts a built server image and proves the main journey: a check-in is accepted,
 # and what the late and failed alerts read appears on /metrics.
 #
-#   scripts/smoke-image.sh IMAGE
+#   scripts/smoke-image.sh IMAGE [REVISION]
+#
+# With REVISION, the server must also report that commit.
 set -euo pipefail
-image=${1:?usage: scripts/smoke-image.sh IMAGE}
+image=${1:?usage: scripts/smoke-image.sh IMAGE [REVISION]}
+revision=${2:-}
 
 # Same limits as production: non-root user, only /data is writable.
 id=$(docker run --detach --read-only --tmpfs /data --publish 127.0.0.1::8080 \
@@ -36,6 +39,11 @@ expect 204 "$(checkin smoke-token '{"status":"fail","interval_seconds":60}')" "f
 
 metrics=$(curl -fsS --max-time 5 "$url/metrics")
 for line in \
+  "pulse_build_info{revision=\"$revision" \
+  'pulse_last_successful_sweep_timestamp_seconds 1' \
+  'pulse_store_unreadable_rows 0' \
+  'pulse_monitor_failing{monitor="smoke-job",project="smoke"} ' \
+  'pulse_checkins_total{outcome="unauthorized"} 1' \
   'pulse_monitor_info{monitor="smoke-job",project="smoke",severity="warning"} 1' \
   'pulse_grace_seconds{monitor="smoke-job",project="smoke"} 5' \
   'pulse_next_expected_timestamp_seconds{monitor="smoke-job",project="smoke"} ' \

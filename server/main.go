@@ -9,6 +9,7 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -24,7 +25,22 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
+// revision is the commit the binary was built from. The Dockerfile sets it.
+var revision = "unknown"
+
+func newJSONLogger(w io.Writer) *slog.Logger {
+	return slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: slog.LevelInfo}))
+}
+
+func newHandler(st *store.Store, auth *api.Authenticator, allowUnauth bool, reg *prometheus.Registry, own *metrics.Server) http.Handler {
+	mux := http.NewServeMux()
+	api.New(st, auth, allowUnauth, own).RegisterRoutes(mux)
+	mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{Registry: reg}))
+	return api.RequestLogging(mux)
+}
+
 func main() {
+	slog.SetDefault(newJSONLogger(os.Stdout))
 	if err := run(); err != nil {
 		slog.Error("fatal", "err", err)
 		os.Exit(1)
@@ -55,14 +71,11 @@ func run() error {
 
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(metrics.NewCollector(st))
-
-	mux := http.NewServeMux()
-	api.New(st, auth, allowUnauth).RegisterRoutes(mux)
-	mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{Registry: reg}))
+	own := metrics.NewServer(reg, revision)
 
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           mux,
+		Handler:           newHandler(st, auth, allowUnauth, reg, own),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
@@ -72,16 +85,12 @@ func run() error {
 	// Initial sweep BEFORE serving: a restart must not expose monitors that are
 	// already past TTL (they would false-alert as late until the first periodic
 	// sweep an hour later).
-	if n, err := st.ExpireOlderThan(ttl); err != nil {
-		slog.Error("initial expiry sweep", "err", err)
-	} else if n > 0 {
-		slog.Info("expired stale monitors at startup", "count", n)
-	}
-	go expiryLoop(ctx, st, ttl)
+	sweep(st, ttl, own)
+	go expiryLoop(ctx, st, ttl, own)
 
 	serveErr := make(chan error, 1)
 	go func() {
-		slog.Info("pulse listening", "addr", addr, "db", dbPath, "ttl", ttl.String())
+		slog.Info("pulse listening", "addr", addr, "db", dbPath, "ttl", ttl.String(), "revision", revision)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serveErr <- err
 		}
@@ -101,7 +110,24 @@ func run() error {
 	return srv.Shutdown(shutCtx)
 }
 
-func expiryLoop(ctx context.Context, st *store.Store, ttl time.Duration) {
+// sweep removes stale monitors and names them, so that a job which stopped long ago
+// can still be found in the logs.
+func sweep(st *store.Store, ttl time.Duration, own *metrics.Server) {
+	res, err := st.ExpireOlderThan(ttl)
+	if err != nil {
+		slog.Error("expiry sweep failed", "err", err)
+		return
+	}
+	for _, m := range res.Expired {
+		slog.Info("expired stale monitor", "slug", m.Slug, "project", m.Project, "last_seen", m.LastSeen)
+	}
+	for _, slug := range res.Unreadable {
+		slog.Error("unreadable monitor row", "slug", slug)
+	}
+	own.Swept(len(res.Expired), time.Now())
+}
+
+func expiryLoop(ctx context.Context, st *store.Store, ttl time.Duration, own *metrics.Server) {
 	t := time.NewTicker(time.Hour)
 	defer t.Stop()
 	for {
@@ -109,11 +135,7 @@ func expiryLoop(ctx context.Context, st *store.Store, ttl time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			if n, err := st.ExpireOlderThan(ttl); err != nil {
-				slog.Error("expiry sweep", "err", err)
-			} else if n > 0 {
-				slog.Info("expired stale monitors", "count", n)
-			}
+			sweep(st, ttl, own)
 		}
 	}
 }

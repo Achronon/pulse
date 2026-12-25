@@ -43,7 +43,7 @@ func TestApplyLifecycle(t *testing.T) {
 	s.now = func() time.Time { return fixed }
 
 	// register carries schedule metadata + initial next_expected via interval.
-	m, err := s.Apply("job", CheckIn{Status: StatusRegister, Project: "empera", IntervalSeconds: 300, GraceSeconds: 120, MaxRuntimeSeconds: 240})
+	m, err := s.Apply("job", Scope{Project: "empera"}, CheckIn{Status: StatusRegister, Project: "empera", IntervalSeconds: 300, GraceSeconds: 120, MaxRuntimeSeconds: 240})
 	if err != nil {
 		t.Fatalf("register: %v", err)
 	}
@@ -55,12 +55,12 @@ func TestApplyLifecycle(t *testing.T) {
 	}
 
 	// start sets last_start only.
-	if m, _ = s.Apply("job", CheckIn{Status: StatusStart}); m.LastStart != fixed.Unix() {
+	if m, _ = s.Apply("job", Scope{Wildcard: true}, CheckIn{Status: StatusStart}); m.LastStart != fixed.Unix() {
 		t.Errorf("last_start = %d, want %d", m.LastStart, fixed.Unix())
 	}
 
 	// ok sets last_success, duration, increments RunsOK, advances next_expected.
-	m, _ = s.Apply("job", CheckIn{Status: StatusOK, IntervalSeconds: 300, DurationSeconds: 1.5})
+	m, _ = s.Apply("job", Scope{Wildcard: true}, CheckIn{Status: StatusOK, IntervalSeconds: 300, DurationSeconds: 1.5})
 	if m.LastSuccess != fixed.Unix() || m.RunsOK != 1 || m.LastDuration != 1.5 {
 		t.Errorf("ok state wrong: %+v", m)
 	}
@@ -71,7 +71,7 @@ func TestApplyLifecycle(t *testing.T) {
 	}
 
 	// fail increments RunsFail.
-	if m, _ = s.Apply("job", CheckIn{Status: StatusFail}); m.RunsFail != 1 {
+	if m, _ = s.Apply("job", Scope{Wildcard: true}, CheckIn{Status: StatusFail}); m.RunsFail != 1 {
 		t.Errorf("runs_fail = %d, want 1", m.RunsFail)
 	}
 }
@@ -79,7 +79,7 @@ func TestApplyLifecycle(t *testing.T) {
 func TestNextExpectedAtWins(t *testing.T) {
 	s := newTestStore(t)
 	explicit := int64(1_700_009_999)
-	m, err := s.Apply("job", CheckIn{Status: StatusOK, IntervalSeconds: 300, NextExpectedAt: explicit})
+	m, err := s.Apply("job", Scope{Wildcard: true}, CheckIn{Status: StatusOK, IntervalSeconds: 300, NextExpectedAt: explicit})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,14 +90,14 @@ func TestNextExpectedAtWins(t *testing.T) {
 
 func TestInvalidStatus(t *testing.T) {
 	s := newTestStore(t)
-	if _, err := s.Apply("job", CheckIn{Status: "bogus"}); err == nil {
+	if _, err := s.Apply("job", Scope{Wildcard: true}, CheckIn{Status: "bogus"}); err == nil {
 		t.Fatal("expected error for invalid status")
 	}
 }
 
 func TestSeverityDefaultsAndBarePingsPreserveIt(t *testing.T) {
 	s := newTestStore(t)
-	m, err := s.Apply("job", CheckIn{Status: StatusRegister, Project: "p", Severity: stringPtr(SeverityCritical)})
+	m, err := s.Apply("job", Scope{Project: "p"}, CheckIn{Status: StatusRegister, Project: "p", Severity: stringPtr(SeverityCritical)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +105,7 @@ func TestSeverityDefaultsAndBarePingsPreserveIt(t *testing.T) {
 		t.Fatalf("severity = %q, want %q", m.Severity, SeverityCritical)
 	}
 
-	m, err = s.Apply("job", CheckIn{Status: StatusOK})
+	m, err = s.Apply("job", Scope{Wildcard: true}, CheckIn{Status: StatusOK})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +113,7 @@ func TestSeverityDefaultsAndBarePingsPreserveIt(t *testing.T) {
 		t.Errorf("bare ping changed severity to %q", m.Severity)
 	}
 
-	m, err = s.Apply("defaulted", CheckIn{Status: StatusRegister})
+	m, err = s.Apply("defaulted", Scope{Wildcard: true}, CheckIn{Status: StatusRegister})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +124,7 @@ func TestSeverityDefaultsAndBarePingsPreserveIt(t *testing.T) {
 
 func TestInvalidSeverity(t *testing.T) {
 	s := newTestStore(t)
-	if _, err := s.Apply("job", CheckIn{Status: StatusRegister, Severity: stringPtr("urgent")}); !errors.Is(err, ErrInvalidSeverity) {
+	if _, err := s.Apply("job", Scope{Wildcard: true}, CheckIn{Status: StatusRegister, Severity: stringPtr("urgent")}); !errors.Is(err, ErrInvalidSeverity) {
 		t.Fatalf("error = %v, want ErrInvalidSeverity", err)
 	}
 }
@@ -136,10 +136,10 @@ func TestPersistenceAcrossReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Apply("job", CheckIn{Status: StatusRegister, Project: "p", Severity: stringPtr(SeverityCritical), IntervalSeconds: 60}); err != nil {
+	if _, err := s.Apply("job", Scope{Project: "p"}, CheckIn{Status: StatusRegister, Project: "p", Severity: stringPtr(SeverityCritical), IntervalSeconds: 60}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Apply("job", CheckIn{Status: StatusOK}); err != nil {
+	if _, err := s.Apply("job", Scope{Wildcard: true}, CheckIn{Status: StatusOK}); err != nil {
 		t.Fatal(err)
 	}
 	_ = s.Close()
@@ -207,20 +207,20 @@ func TestExpireOlderThan(t *testing.T) {
 
 	// stale monitor last seen 48h ago.
 	s.now = func() time.Time { return base.Add(-48 * time.Hour) }
-	if _, err := s.Apply("stale", CheckIn{Status: StatusOK, IntervalSeconds: 60}); err != nil {
+	if _, err := s.Apply("stale", Scope{Wildcard: true}, CheckIn{Status: StatusOK, IntervalSeconds: 60}); err != nil {
 		t.Fatal(err)
 	}
 	// fresh monitor seen now.
 	s.now = func() time.Time { return base }
-	if _, err := s.Apply("fresh", CheckIn{Status: StatusOK, IntervalSeconds: 60}); err != nil {
+	if _, err := s.Apply("fresh", Scope{Wildcard: true}, CheckIn{Status: StatusOK, IntervalSeconds: 60}); err != nil {
 		t.Fatal(err)
 	}
 
-	n, err := s.ExpireOlderThan(24 * time.Hour)
+	sweep, err := s.ExpireOlderThan(24 * time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n != 1 {
+	if n := len(sweep.Expired); n != 1 {
 		t.Fatalf("expired %d, want 1", n)
 	}
 	if _, found, _ := s.Get("stale"); found {
