@@ -1,12 +1,11 @@
-# Publish @achronon/pulse-nest to npm (HLM-497).
+# Publish @achrononlimited/pulse-nest to npm (HLM-497, HLM-506).
 #
-# Deliberate, tag-triggered publish. To release:
-#   1. bump clients/nest/package.json "version" (e.g. 0.1.0) on main
-#   2. tag the commit:  git tag pulse-nest-v0.1.0 && git push origin pulse-nest-v0.1.0
+# Only a pulse-nest-v* tag on a commit of main publishes. The steps are in AGENTS.md
+# under "Release". A manual run publishes only when it is started on such a tag.
 #
-# Requires repo secret NPM_TOKEN — an npm automation token for the @achronon
-# org/scope with publish rights. Publishes with --provenance (supply-chain
-# attestation via GitHub OIDC; needs id-token: write).
+# NPM_TOKEN belongs in the npm-publish environment, which should accept only
+# pulse-nest-v* tags, not in the repository secrets. No run of this workflow has
+# published yet: npm asked for a one-time password (EOTP). See HLM-506.
 name: publish-nest
 
 on:
@@ -23,13 +22,17 @@ jobs:
   publish:
     name: build + publish to npm
     runs-on: ubuntu-latest
+    environment: npm-publish
     defaults:
       run:
         working-directory: clients/nest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0 # the tag guard needs the history of main
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24.22.3"
           registry-url: "https://registry.npmjs.org"
@@ -37,14 +40,23 @@ jobs:
       - name: Install (clean, lockfile-pinned)
         run: npm ci
 
-      - name: Guard — tag version matches package.json
+      - name: Guard the tag, package name and version
         if: startsWith(github.ref, 'refs/tags/')
         run: |
+          PKG_NAME="$(node -p "require('./package.json').name")"
           PKG_VERSION="$(node -p "require('./package.json').version")"
           TAG_VERSION="${GITHUB_REF_NAME#pulse-nest-v}"
-          echo "package.json=$PKG_VERSION  tag=$TAG_VERSION"
+          echo "package=$PKG_NAME@$PKG_VERSION  tag=$GITHUB_REF_NAME"
+          if [ "$PKG_NAME" != "@achrononlimited/pulse-nest" ]; then
+            echo "::error::package name $PKG_NAME is not @achrononlimited/pulse-nest"
+            exit 1
+          fi
           if [ "$PKG_VERSION" != "$TAG_VERSION" ]; then
             echo "::error::tag $GITHUB_REF_NAME does not match package.json version $PKG_VERSION"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::tag $GITHUB_REF_NAME is not on a commit of main"
             exit 1
           fi
 
@@ -55,6 +67,7 @@ jobs:
         run: npm test
 
       - name: Publish
+        if: startsWith(github.ref, 'refs/tags/pulse-nest-v')
         run: npm publish --access public --provenance
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
