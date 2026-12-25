@@ -1,0 +1,13 @@
+server|check-in is accepted and stored|TestCheckinOK
+server|check-in without a valid token is refused|TestCheckinWrongToken
+server|check-in cannot change another project's monitor|TestScopedTokenCannotCrossProject
+server|late: next_expected and grace are always exported|TestCollectorAlwaysEmitsGraceAndLastSuccess
+server|late: a start moves next_expected to the following run|TestStartAdvancesNextExpected
+server|late: a long-interval job is not expired before it is due|TestExpireSkipsLongIntervalNotYetDue
+server|failed: ok and fail runs are counted|TestApplyLifecycle
+go|failed: an error is reported and returned|TestRunFailReportsAndPropagates
+go|check-in: a dead server does not break the job|TestFailOpenOnDeadServer
+python|failed: an exception is reported and re-raised|test_monitor_fail_propagates
+python|check-in: a dead server does not break the job|test_fail_open
+nest|failed: an error is reported and rethrown|pings fail and rethrows on error
+nest|check-in: a dead server does not break the job|is fail-open: transport errors do not affect the result
