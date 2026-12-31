@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -178,6 +179,27 @@ func TestSweepNamesExpiredMonitorsAndRecordsSuccess(t *testing.T) {
 	}
 }
 
+func TestParseDuration(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  time.Duration
+		ok    bool
+	}{
+		{"0", 0, true},
+		{"-", 0, false},
+		{"-1m.5s", -time.Minute - 500*time.Millisecond, true},
+		{"1us2µs3μs", 6 * time.Microsecond, true},
+		{"9223372036854775806ns1ns", math.MaxInt64, true},
+		{"9223372036854775807ns1ns", 0, false},
+		{"-9223372036854775807ns1ns", math.MinInt64, true},
+		{"-9223372036854775808ns1ns", 0, false},
+	} {
+		if got, ok := parseDuration(tc.value); got != tc.want || ok != tc.ok {
+			t.Errorf("parseDuration(%q) = %v, %t, want %v, %t", tc.value, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
 // A typo in PULSE_TTL must not turn into a TTL of zero, which would expire monitors.
 func TestEnvDurationFallsBackOnABadValue(t *testing.T) {
 	const def = 30 * 24 * time.Hour
@@ -196,12 +218,15 @@ func TestShutdownDurations(t *testing.T) {
 	}{
 		{"", "", 0, 10 * time.Second},
 		{"5s", "15s", 5 * time.Second, 15 * time.Second},
+		{"1m0.5s", "+2s250ms", time.Minute + 500*time.Millisecond, 2250 * time.Millisecond},
 		{"0s", "250ms", 0, 250 * time.Millisecond},
 		{"5m", "5m", 5 * time.Minute, 5 * time.Minute},
 		{"invalid", "invalid", 0, 10 * time.Second},
 		{"-1s", "0s", 0, 10 * time.Second},
 		{"5m1s", "-1s", 0, 10 * time.Second},
 		{"1s", "24h", time.Second, 10 * time.Second},
+		{"9223372036854775808ns9223372036854775808ns100ms", "9223372036854775808ns9223372036854775808ns1ns", 0, 10 * time.Second},
+		{"9223372036854775807ns1ns9223372036854775808ns1s", "1s-500ms", 0, 10 * time.Second},
 	} {
 		t.Setenv("PULSE_SHUTDOWN_DRAIN", tc.drain)
 		t.Setenv("PULSE_SHUTDOWN_TIMEOUT", tc.timeout)
@@ -375,5 +400,21 @@ func TestShutdownTimeoutClosesStalledCheckin(t *testing.T) {
 	}
 	if _, err := reader.ReadByte(); !errors.Is(err, io.EOF) {
 		t.Fatalf("stalled connection: got %v, want EOF", err)
+	}
+}
+
+func TestServeReturnsOnListenerError(t *testing.T) {
+	ln, _, done := startPulse(t, "", "")
+	// Leave the parent context live so serve must stop the expiry loop itself.
+	if err := ln.Listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("serve error = %v, want closed listener", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("serve did not return after listener failure")
 	}
 }

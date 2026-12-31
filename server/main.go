@@ -11,11 +11,14 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -95,7 +98,14 @@ func serve(ctx context.Context, ln net.Listener) error {
 	// already past TTL (they would false-alert as late until the first periodic
 	// sweep an hour later).
 	sweep(st, ttl, own)
-	go expiryLoop(ctx, st, ttl, own)
+	expiryCtx, stopExpiry := context.WithCancel(ctx)
+	var expiry sync.WaitGroup
+	expiry.Go(func() { expiryLoop(expiryCtx, st, ttl, own) })
+	defer func() {
+		// Serve can fail before ctx is canceled. Join any sweep before st.Close.
+		stopExpiry()
+		expiry.Wait()
+	}()
 
 	serveErr := make(chan error, 1)
 	go func() {
@@ -160,9 +170,38 @@ func env(key, def string) string {
 	return def
 }
 
+var durationPart = regexp.MustCompile(`^[0-9.]+[a-zµμ]+`)
+
+// ParseDuration can wrap when adding two 1<<63 ns components. Let it
+// validate each number and unit, then check the sum before each addition.
+func parseDuration(s string) (time.Duration, bool) {
+	sign := ""
+	if strings.HasPrefix(s, "+") || strings.HasPrefix(s, "-") {
+		sign, s = s[:1], s[1:]
+	}
+	if s == "" || s == "0" {
+		return 0, s == "0"
+	}
+
+	var total time.Duration
+	for s != "" {
+		part := durationPart.FindString(s)
+		if part == "" {
+			return 0, false
+		}
+		d, err := time.ParseDuration(sign + part)
+		if err != nil || (d > 0 && total > math.MaxInt64-d) || (d < 0 && total < math.MinInt64-d) {
+			return 0, false
+		}
+		total += d
+		s = s[len(part):]
+	}
+	return total, true
+}
+
 func envDuration(key string, def time.Duration) time.Duration {
 	if v := os.Getenv(key); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
+		if d, ok := parseDuration(v); ok {
 			return d
 		}
 		slog.Warn("invalid duration, using default", "key", key, "value", v, "default", def.String())
