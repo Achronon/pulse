@@ -76,18 +76,28 @@ func New(s *store.Store, a *Authenticator, allowUnauth bool, m *metrics.Server) 
 	return &Server{store: s, auth: a, allowUnauth: allowUnauth, metrics: m}
 }
 
-// RegisterRoutes attaches the check-in and health handlers to mux. Wrap the finished
-// mux in RequestLogging.
-func (s *Server) RegisterRoutes(mux *http.ServeMux) {
+// RegisterRoutes attaches the check-in and probe handlers. Closing draining
+// withdraws readiness without cancelling any check-in request.
+func (s *Server) RegisterRoutes(mux *http.ServeMux, draining <-chan struct{}) {
 	mux.HandleFunc("POST /v1/checkin/{slug}", s.handleCheckin)
-	mux.HandleFunc("GET /healthz", s.handleHealthz)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case <-draining:
+			http.Error(w, "draining", http.StatusServiceUnavailable)
+		default:
+			s.handleReadyz(w)
+		}
+	})
 }
 
-// handleHealthz fails when the store cannot be read, so Kubernetes restarts the pod.
+// A pod with an unreadable store should not receive new traffic.
 // Failed writes show up in pulse_store_write_errors_total instead.
-func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleReadyz(w http.ResponseWriter) {
 	if err := s.store.Ping(); err != nil {
-		slog.Error("healthz: store cannot be read", "err", err)
+		slog.Error("readyz: store cannot be read", "err", err)
 		http.Error(w, "store unavailable", http.StatusServiceUnavailable)
 		return
 	}

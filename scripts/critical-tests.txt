@@ -1,4 +1,5 @@
 server|check-in is accepted and stored|TestCheckinOK
+server|check-ins during shutdown are persisted|TestGracefulShutdownPreservesCheckins
 server|check-in without a valid token is refused|TestCheckinWrongToken
 server|check-in cannot change another project's monitor|TestScopedTokenCannotCrossProject
 server|check-in cannot claim a monitor without a project|TestScopedTokenCannotClaimProjectlessMonitor

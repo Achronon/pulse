@@ -30,6 +30,22 @@ job + @Pulse/pulse.Run/@pulse  ──register/start/ok/fail──▶  pulse serv
 The client computes `next_expected_at` from its own cron expression, so complex
 schedules work without a server-side cron engine. The server stays dumb on purpose.
 
+## Server shutdown
+
+Use `GET /healthz` for liveness and `GET /readyz` for readiness. Both are
+unauthenticated. Readiness returns 503 if bbolt cannot be read or as soon as
+Pulse receives SIGTERM or SIGINT. Liveness stays at 200 during the drain.
+
+Pulse keeps accepting check-ins for `PULSE_SHUTDOWN_DRAIN` (default `0s`), then
+stops listening and gives active requests `PULSE_SHUTDOWN_TIMEOUT` (default
+`10s`) to finish before closing bbolt. Both settings accept Go durations up to
+`5m`. Negative durations, a zero timeout and invalid values use the defaults.
+
+For Kubernetes, allow time for endpoint changes to propagate (for example,
+`PULSE_SHUTDOWN_DRAIN=5s`) and set `terminationGracePeriodSeconds` above the
+combined drain and timeout. A single-replica rollout can still lose check-ins
+between the old listener closing and its replacement becoming ready.
+
 ## Layout (planned)
 
 ```

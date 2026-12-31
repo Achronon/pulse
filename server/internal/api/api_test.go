@@ -31,7 +31,7 @@ func newTestServerWithMetrics(t *testing.T, auth *Authenticator, allowUnauth boo
 	t.Cleanup(func() { _ = st.Close() })
 	reg := prometheus.NewRegistry()
 	mux := http.NewServeMux()
-	New(st, auth, allowUnauth, metrics.NewServer(reg, "test")).RegisterRoutes(mux)
+	New(st, auth, allowUnauth, metrics.NewServer(reg, "test")).RegisterRoutes(mux, nil)
 	ts := httptest.NewServer(RequestLogging(mux))
 	t.Cleanup(ts.Close)
 	return ts, st, reg
@@ -479,24 +479,24 @@ func scrape(t *testing.T, reg *prometheus.Registry) string {
 	return rec.Body.String()
 }
 
-func TestHealthzFollowsTheStore(t *testing.T) {
+func TestOnlyReadinessFollowsTheStore(t *testing.T) {
 	ts, st := newTestServer(t, NewAuthenticator("secret", nil), false)
-	status := func() int {
+	check := func(path string, want int) {
 		t.Helper()
-		resp, err := http.Get(ts.URL + "/healthz")
+		resp, err := http.Get(ts.URL + path)
 		if err != nil {
 			t.Fatal(err)
 		}
 		resp.Body.Close()
-		return resp.StatusCode
+		if resp.StatusCode != want {
+			t.Errorf("%s: %d, want %d", path, resp.StatusCode, want)
+		}
 	}
-	if got := status(); got != http.StatusOK {
-		t.Errorf("open store: %d, want 200", got)
-	}
+	check("/healthz", http.StatusOK)
+	check("/readyz", http.StatusOK)
 	_ = st.Close()
-	if got := status(); got != http.StatusServiceUnavailable {
-		t.Errorf("closed store: %d, want 503", got)
-	}
+	check("/healthz", http.StatusOK)
+	check("/readyz", http.StatusServiceUnavailable)
 }
 
 // HLM-1070, over HTTP: a scoped token gets 403 on a monitor without a project.

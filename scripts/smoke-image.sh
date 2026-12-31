@@ -23,6 +23,7 @@ trap finish EXIT
 url="http://$(docker port "$id" 8080/tcp | head -n 1)"
 # -f makes curl fail on an HTTP error, and set -e then stops the script.
 curl -fsS --max-time 5 --retry 20 --retry-delay 1 --retry-all-errors "$url/healthz"
+curl -fsS --max-time 5 "$url/readyz"
 
 checkin() { # token, JSON body; prints the HTTP status
   curl -sS --max-time 5 --output /dev/null --write-out '%{http_code}' \

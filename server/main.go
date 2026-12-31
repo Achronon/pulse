@@ -11,6 +11,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -32,9 +33,9 @@ func newJSONLogger(w io.Writer) *slog.Logger {
 	return slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: slog.LevelInfo}))
 }
 
-func newHandler(st *store.Store, auth *api.Authenticator, allowUnauth bool, reg *prometheus.Registry, own *metrics.Server) http.Handler {
+func newHandler(s *api.Server, reg *prometheus.Registry, draining <-chan struct{}) http.Handler {
 	mux := http.NewServeMux()
-	api.New(st, auth, allowUnauth, own).RegisterRoutes(mux)
+	s.RegisterRoutes(mux, draining)
 	mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{Registry: reg}))
 	return api.RequestLogging(mux)
 }
@@ -48,9 +49,21 @@ func main() {
 }
 
 func run() error {
-	addr := env("PULSE_ADDR", ":8080")
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	ln, err := net.Listen("tcp", env("PULSE_ADDR", ":8080"))
+	if err != nil {
+		return err
+	}
+	defer ln.Close()
+	return serve(ctx, ln)
+}
+
+func serve(ctx context.Context, ln net.Listener) error {
 	dbPath := env("PULSE_DB", "/data/pulse.db")
 	ttl := envDuration("PULSE_TTL", 30*24*time.Hour)
+	drain, timeout := shutdownDurations()
 
 	st, err := store.Open(dbPath)
 	if err != nil {
@@ -74,13 +87,9 @@ func run() error {
 	own := metrics.NewServer(reg, revision)
 
 	srv := &http.Server{
-		Addr:              addr,
-		Handler:           newHandler(st, auth, allowUnauth, reg, own),
+		Handler:           newHandler(api.New(st, auth, allowUnauth, own), reg, ctx.Done()),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	// Initial sweep BEFORE serving: a restart must not expose monitors that are
 	// already past TTL (they would false-alert as late until the first periodic
@@ -90,24 +99,28 @@ func run() error {
 
 	serveErr := make(chan error, 1)
 	go func() {
-		slog.Info("pulse listening", "addr", addr, "db", dbPath, "ttl", ttl.String(), "revision", revision)
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			serveErr <- err
-		}
+		slog.Info("pulse listening", "addr", ln.Addr().String(), "db", dbPath, "ttl", ttl.String(), "revision", revision)
+		serveErr <- srv.Serve(ln)
 	}()
 
-	// Return a real error if the listener fails (e.g. port in use) so supervisors
-	// and CI see a non-zero exit instead of a misleading clean shutdown.
 	select {
 	case err := <-serveErr:
 		return err
 	case <-ctx.Done():
 	}
 
-	slog.Info("shutting down")
-	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// ctx.Done has already withdrawn readiness. Keep accepting check-ins while
+	// endpoints propagate, then give active requests their own full timeout.
+	slog.Info("shutting down", "drain", drain.String(), "timeout", timeout.String())
+	time.Sleep(drain)
+	shutCtx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	return srv.Shutdown(shutCtx)
+	if err := srv.Shutdown(shutCtx); err != nil {
+		// Shutdown leaves active connections open on timeout.
+		_ = srv.Close()
+		return err
+	}
+	return nil
 }
 
 // sweep removes stale monitors and names them, so that a job which stopped long ago
@@ -155,6 +168,21 @@ func envDuration(key string, def time.Duration) time.Duration {
 		slog.Warn("invalid duration, using default", "key", key, "value", v, "default", def.String())
 	}
 	return def
+}
+
+func shutdownDurations() (drain, timeout time.Duration) {
+	const defaultTimeout = 10 * time.Second
+	drain = envDuration("PULSE_SHUTDOWN_DRAIN", 0)
+	timeout = envDuration("PULSE_SHUTDOWN_TIMEOUT", defaultTimeout)
+	if drain < 0 || drain > 5*time.Minute {
+		slog.Warn("PULSE_SHUTDOWN_DRAIN outside 0s to 5m, using 0s")
+		drain = 0
+	}
+	if timeout <= 0 || timeout > 5*time.Minute {
+		slog.Warn("PULSE_SHUTDOWN_TIMEOUT must be positive and at most 5m, using 10s")
+		timeout = defaultTimeout
+	}
+	return drain, timeout
 }
 
 // parseTokens parses "project:token,project2:token2" into a token->project map.

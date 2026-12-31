@@ -66,7 +66,7 @@ func serveRows(t *testing.T, auth *Authenticator, rows map[string]string) (*http
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(metrics.NewCollector(st))
 	mux := http.NewServeMux()
-	New(st, auth, false, metrics.NewServer(reg, "test")).RegisterRoutes(mux)
+	New(st, auth, false, metrics.NewServer(reg, "test")).RegisterRoutes(mux, nil)
 	ts := httptest.NewServer(RequestLogging(mux))
 	t.Cleanup(ts.Close)
 	return ts, st, reg
