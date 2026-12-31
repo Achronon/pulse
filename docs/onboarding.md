@@ -7,7 +7,7 @@ dumb. (Design: [`kb/plans/active/0001-pulse-heartbeat-monitoring-primitive.md`](
 
 - **Endpoint:** `https://pulse.helhe.im/v1/checkin/<slug>` (bearer-token auth — the
   only path exposed publicly).
-- `/metrics` and `/healthz` are in-cluster only.
+- `/metrics`, `/healthz` and `/readyz` are in-cluster only.
 - **Fail-open:** every client swallows check-in errors so monitoring never breaks
   the job it wraps.
 
